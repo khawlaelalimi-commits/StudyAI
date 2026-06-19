@@ -13,6 +13,7 @@ ApiHandler::ApiHandler(QObject* p) : QObject(p), m_nam(new QNetworkAccessManager
 void ApiHandler::setApiKey(const QString& k)  { m_apiKey = k; }
 void ApiHandler::setLanguage(const QString& l) { m_language = l; }
 
+// ── Script Python built-in : gère stream\n ET stream\r\n ──
 static const char* kPyExtract = R"PYEOF(
 import sys, zlib, re
 
@@ -43,35 +44,38 @@ def decode_a85(b):
 
 text_parts = []
 
-for m in re.finditer(rb'stream\n(.*?)endstream', data, re.DOTALL):
+# Gere stream\r\n ET stream\n (PDFs Windows et Unix)
+for m in re.finditer(rb'stream\r?\n(.*?)endstream', data, re.DOTALL):
     stream_raw = m.group(1)
-
-    # Trouver le dictionnaire qui précède
     start = m.start()
-    dict_raw = data[max(0,start-300):start]
+    dict_raw = data[max(0,start-400):start]
+
     fm = re.search(rb'/Filter\s*(\[.*?\]|/\S+)', dict_raw)
     filters = re.findall(rb'/(\w+)', fm.group(1)) if fm else []
 
-    # Ignorer images et fonts
-    if any(x in dict_raw for x in [b'/Image',b'/ColorSpace',b'/Shading',b'/BaseFont']): continue
+    # Ignorer images, fonts, colorspace
+    skip_keys = [b'/Image', b'/ColorSpace', b'/Shading', b'/BaseFont',
+                 b'/Type1', b'/TrueType', b'/CIDFont']
+    if any(x in dict_raw for x in skip_keys): continue
 
-    # Décoder les filtres
+    # Decoder
     content = stream_raw
-    if b'ASCII85Decode' in b' '.join(filters) or b'A85' in b' '.join(filters):
+    filters_str = b' '.join(filters)
+    if b'ASCII85Decode' in filters_str or b'A85' in filters_str:
         content = decode_a85(content)
-    if b'FlateDecode' in b' '.join(filters) or b'Fl' in filters:
+    if b'FlateDecode' in filters_str or b'Fl' in filters:
         try: content = zlib.decompress(content)
         except:
             try: content = zlib.decompress(content, -15)
             except: continue
 
-    # Vérifier que c'est un flux de contenu PDF
+    # Verifier que c'est un vrai flux de contenu
     if b'BT' not in content and b'Tj' not in content: continue
 
     try: c = content.decode('latin-1')
     except: continue
 
-    # Extraire les chaînes littérales (...)
+    # Extraire chaines litterales (...)
     for s in re.findall(r'\(([^)\\]*(?:\\.[^)\\]*)*)\)', c):
         s = re.sub(r'\\([0-7]{1,3})', lambda m: chr(int(m.group(1),8)), s)
         s = re.sub(r'\\(.)', lambda m: m.group(1), s)
@@ -80,6 +84,14 @@ for m in re.finditer(rb'stream\n(.*?)endstream', data, re.DOTALL):
             text_parts.append(s)
 
 result = ' '.join(text_parts).strip()
+
+# Verifier que ce n'est pas du texte PDF interne (structure)
+pdf_keywords = ['FlateDecode','ASCII85','Helvetica','endobj','startxref',
+                'xref','trailer','ProcSet','MediaBox','Resources']
+keyword_count = sum(1 for k in pdf_keywords if k in result)
+if keyword_count >= 3:
+    result = ''  # C'est la structure PDF, pas le contenu
+
 if len(result) > 50:
     print(result)
 )PYEOF";
@@ -95,7 +107,7 @@ QString ApiHandler::extractText(const QByteArray& data) {
 
     QString result;
 
-
+    // Méthode 1 : pdftotext (Linux/Mac)
     {
         QProcess proc;
         proc.start("pdftotext", {"-enc","UTF-8",tmpPath,"-"});
@@ -104,7 +116,7 @@ QString ApiHandler::extractText(const QByteArray& data) {
         if (r.length() > 100) result = r;
     }
 
-
+    // Méthode 2 : Python built-in (zlib + re, aucun package requis)
     if (result.length() < 100) {
         QString pyPath = QDir::tempPath() + "/studyai_extract.py";
         QFile pf(pyPath);
@@ -121,7 +133,7 @@ QString ApiHandler::extractText(const QByteArray& data) {
         QFile::remove(pyPath);
     }
 
-
+    // Méthode 3 : pypdf (si installé)
     if (result.length() < 100) {
         QString pyPath2 = QDir::tempPath() + "/studyai_pypdf.py";
         QFile pf2(pyPath2);
